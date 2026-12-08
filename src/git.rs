@@ -1069,7 +1069,36 @@ fn run_steps(dir: &Path, steps: &[Vec<String>]) -> OpResult {
     result
 }
 
+/// One fetch at a time in a repository. The one made in the background and one the
+/// user starts would otherwise trip over each other's ref locks, and the user's fail.
+fn fetch_turn(repo: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    static TURNS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    TURNS.lock().unwrap_or_else(|e| e.into_inner()).entry(repo.to_path_buf()).or_default().clone()
+}
+
+/// A fetch of every remote that nobody waits for. It puts nothing on screen (no
+/// sign-in window, no passphrase question) and gives a dead connection up after half
+/// a minute. Says whether it worked, and whether it brought anything.
+pub fn fetch_in_background(repo: &Path) -> (bool, bool) {
+    let turn = fetch_turn(repo);
+    let _held = turn.lock().unwrap_or_else(|e| e.into_inner());
+    let args = ["-c", "core.askPass=", "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30", "fetch", "--all", "--prune", "--jobs=0"];
+    let quiet = [("GCM_INTERACTIVE", "never"), ("SSH_ASKPASS_REQUIRE", "never")];
+    let out = finished(repo, command(repo).args(args).env_remove("GIT_ASKPASS").env_remove("SSH_ASKPASS").envs(quiet).output());
+    // Every ref a fetch moves, adds or prunes is reported with an arrow.
+    (out.ok, out.stderr.contains("->"))
+}
+
+/// What the remote branches gained in the last two weeks, as lines of the author's
+/// address, a unit separator and the subject; and the user's own address here.
+pub fn others_log(repo: &Path) -> (String, String) {
+    let log = run(repo, &["log", "--remotes", "--since=14.days", "-n3000", "--format=%ae%x1f%s"]).stdout;
+    (log, run(repo, &["config", "user.email"]).stdout.trim().to_string())
+}
+
 pub fn run_op(repo: &Path, op: &Op) -> OpResult {
+    let turn = matches!(op, Op::Fetch { .. } | Op::Pull { .. }).then(|| fetch_turn(repo));
+    let _held = turn.as_ref().map(|turn| turn.lock().unwrap_or_else(|e| e.into_inner()));
     match op.steps() {
         Ok(steps) => run_steps(repo, &steps),
         Err(error) => OpResult { ok: false, log: format!("{}: {error}\n", op.title()), error },

@@ -38,6 +38,8 @@ Spoon drives the `git` command line, so Git must be installed.
 - Conflict editor in its own window: pick single lines from either side, edit the result,
   then continue, skip or abort; whole-file "use ours" and "use theirs" as well
 - Remotes: fetch, pull (merge or rebase), push (with lease), add and remove remotes
+- Auto fetch: the repositories in most use are fetched in the background and when Spoon comes
+  back to the front. How active one is comes from what you do in it and what others push to it
 - Tags and stashes, including pushing and deleting tags on a remote
 - Worktrees: add, remove, prune
 - Multi-select in the sidebar (Ctrl or Shift click) with batch delete for branches,
@@ -118,6 +120,8 @@ Preferences are stored in `%APPDATA%\Spoon\preference.json` on Windows and in
 `$XDG_CONFIG_HOME/spoon/preference.json` (or `~/.config/spoon`) on Linux. They include
 the pane sizes and which sidebar sections are open. The window's size, place and
 maximized state are kept beside them in `window.ron`.
+What auto fetch counts about each repository is kept there too, in `activity.json`; it
+never leaves the computer.
 
 ## Layout of the code
 
@@ -133,6 +137,7 @@ maximized state are kept beside them in `window.ron`.
 | `src/conflict.rs` | Merge conflict model: parse markers, pick lines, render |
 | `src/merge_editor.rs` | Conflict editor UI |
 | `src/open_in.rs` | Finds installed terminals and editors, opens the repository in them |
+| `src/activity.rs` | How active each repository is, and which ones are kept fetched |
 | `src/dpi_drag.rs` | Windows: keeps a window dragged between screens of different scaling from jumping |
 | `src/app.rs` | Tabs, welcome page, clone, settings window |
 | `src/icon.rs` | The logo, generated in code (`spoon --export-logo assets`) |

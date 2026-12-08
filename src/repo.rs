@@ -118,6 +118,8 @@ pub struct RepoView {
     pub name: String,
     /// A repository (submodule, worktree) the user asked to open in a new tab.
     pub open_request: Option<PathBuf>,
+    /// What the user did here since the app last asked: one entry per finished operation.
+    pub events: Vec<crate::activity::Event>,
     snap: Option<Arc<Snapshot>>,
     graph: Arc<Graph>,
     tx: Sender<Msg>,
@@ -202,6 +204,7 @@ impl RepoView {
             path,
             name,
             open_request: None,
+            events: Vec::new(),
             snap: None,
             graph: Arc::new(Graph::default()),
             tx,
@@ -272,6 +275,11 @@ impl RepoView {
 
     pub fn reload(&mut self, ctx: &Context) {
         self.refresh(ctx, false);
+    }
+
+    /// For a fetch made behind the user's back: shows what it brought.
+    pub fn refresh_refs(&mut self, ctx: &Context) {
+        self.refresh(ctx, true);
     }
 
     /// Reads the repository again. With `refs_only` the files cannot have changed (a
@@ -377,6 +385,9 @@ impl RepoView {
 
     fn on_done(&mut self, ctx: &Context, title: &'static str, result: OpResult) {
         self.busy = None;
+        if result.ok {
+            self.events.push(crate::activity::Event::of(title));
+        }
         self.log += &result.log;
         let conflicts = result.log.lines().filter(|line| line.starts_with("CONFLICT")).count();
         if !result.ok && conflicts > 0 {

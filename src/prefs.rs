@@ -30,6 +30,8 @@ pub struct Prefs {
     pub shared_folder_colors: BTreeMap<String, f32>,
     pub layout: Layout,
     pub tools: Tools,
+    /// Keep the more active repositories fetched in the background. See `activity`.
+    pub auto_fetch: bool,
 }
 
 /// Programs Spoon hands work to.
@@ -69,7 +71,7 @@ impl Default for Layout {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { theme: ThemePrefs::default(), repos: Vec::new(), open: Vec::new(), history_limit: 5000, zoom: 0.9, open_folders: BTreeMap::new(), folder_colors: BTreeMap::new(), share_folder_colors: false, shared_folder_colors: BTreeMap::new(), layout: Layout::default(), tools: Tools::default() }
+        Self { theme: ThemePrefs::default(), repos: Vec::new(), open: Vec::new(), history_limit: 5000, zoom: 0.9, open_folders: BTreeMap::new(), folder_colors: BTreeMap::new(), share_folder_colors: false, shared_folder_colors: BTreeMap::new(), layout: Layout::default(), tools: Tools::default(), auto_fetch: true }
     }
 }
 

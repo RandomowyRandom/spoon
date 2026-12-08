@@ -2120,3 +2120,89 @@ fn folder_colors_are_each_repository_s_own_or_shared() {
     let read: Prefs = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
     assert_eq!(read, prefs);
 }
+
+#[test]
+fn activity_decides_which_repositories_stay_fetched() {
+    use crate::activity::{Activity, Event, Others, Stats, due, pause};
+    const DAY: i64 = 86_400;
+    let now = 1_800_000_000;
+
+    // The user's number: nothing done is 0, more acts come nearer to 1, and it fades with time.
+    let mut stats = Stats::default();
+    assert_eq!(stats.mine(now), 0.0);
+    stats.record(Event::Visit, now);
+    let one_visit = stats.mine(now);
+    for event in [Event::Commit, Event::Pull, Event::Push, Event::Fetch, Event::Visit] {
+        stats.record(event, now);
+    }
+    let busy = stats.mine(now);
+    assert!(0.0 < one_visit && one_visit < busy && busy < 1.0, "{one_visit} {busy}");
+    assert!(stats.mine(now + 3 * DAY) < busy && stats.mine(now + 3 * DAY) > stats.mine(now + 30 * DAY));
+    assert!(stats.mine(now + 365 * DAY) < 0.01);
+    // A commit says more than a visit; each kind is counted on its own.
+    let (mut visited, mut committed) = (Stats::default(), Stats::default());
+    visited.record(Event::Visit, now);
+    committed.record(Event::Commit, now);
+    assert!(committed.mine(now) > visited.mine(now));
+    assert_eq!(stats.acts[&Event::Visit].round(), 2.0);
+    assert_eq!([Event::of("Pull"), Event::of("Checkout"), Event::of("Stage lines")], [Event::Pull, Event::Checkout, Event::Other]);
+
+    // Other people's number: their commits, merged pull requests and how many they are. The user's own do not count.
+    let log = "me@x.io\u{1f}my work\nAnn@x.io\u{1f}Merge pull request #7 from ann/soup\nann@x.io\u{1f}Stir (#12)\nbob@x.io\u{1f}fix (#no)\nME@x.io\u{1f}more of mine (#3)\n";
+    let others = Others::from_log(log, "me@x.io");
+    assert_eq!(others, Others { commits: 3, pulls: 2, authors: 2 });
+    assert_eq!(Others::from_log("", "me@x.io").score(), 0.0);
+    assert!(0.0 < others.score() && others.score() < Others { commits: 300, pulls: 40, authors: 9 }.score());
+
+    // The score is three parts the user's number and one part the others'.
+    stats.others = others;
+    assert!((stats.score(now) - (3.0 * stats.mine(now) + others.score()) / 4.0).abs() < 1e-6);
+    assert!((Stats { others: Others { commits: 10_000, ..Default::default() }, ..Default::default() }.score(now) - 0.25).abs() < 0.01);
+
+    // The pause: half an hour for the least active, two minutes for the most, shorter with every step.
+    assert_eq!((pause(0.0), pause(1.0)), (1_800, 120));
+    assert!(pause(0.25) > pause(0.5) && pause(0.5) > pause(0.75));
+    assert!(!due(0.5, now - 100, now, false) && due(0.5, now - pause(0.5), now, false));
+    // Coming back to the window: fetched again unless the last fetch is under a minute old.
+    assert!(due(0.0, now - 61, now, true) && !due(1.0, now - 59, now, true));
+
+    // The more active half is kept fetched, most active first; one never touched is not.
+    let repos: Vec<PathBuf> = ["a", "b", "c", "d", "e"].iter().map(PathBuf::from).collect();
+    let mut activity = Activity::default();
+    for (name, acts) in [("b", 6), ("d", 2), ("e", 1)] {
+        (0..acts).for_each(|_| activity.of_mut(Path::new(name)).record(Event::Commit, now));
+    }
+    let names = |kept: Vec<(PathBuf, f32)>| kept.into_iter().map(|(repo, _)| repo.display().to_string()).collect::<Vec<_>>();
+    assert_eq!(names(activity.kept(&repos, now)), ["b", "d", "e"]);
+    assert_eq!(names(activity.kept(&repos[..3], now)), ["b"], "a and c are untouched: no place in the half makes them kept");
+    assert_eq!(names(activity.kept(&repos[3..], now)), ["d"]);
+    // Others' work alone can earn a place, though at a quarter it weighs less than the user's own.
+    activity.of_mut(Path::new("a")).others = Others { commits: 500, pulls: 60, authors: 12 };
+    assert_eq!(names(activity.kept(&repos, now)), ["b", "d", "a"]);
+
+    // What is kept survives being written and read.
+    let read: Activity = serde_json::from_str(&serde_json::to_string(&activity).unwrap()).unwrap();
+    assert_eq!(read, activity);
+}
+
+#[test]
+fn background_fetch_brings_other_people_s_work() {
+    use crate::activity::Others;
+    let sb = Sandbox::new();
+    let (origin, a) = sb.with_origin();
+    let b = sb.clone(&origin, "b");
+    write(&b, "soup.txt", "s\n");
+    g(&b, &["add", "-A"]);
+    g(&b, &["-c", "user.email=ann@spoon.invalid", "-c", "user.name=Ann", "commit", "-q", "-m", "Stir (#12)"]);
+    g(&b, &["push", "-q", "origin", "HEAD:main"]);
+
+    // It says whether it worked, and whether it brought anything.
+    assert_eq!(git::fetch_in_background(&a), (true, true));
+    assert_eq!(git::fetch_in_background(&a), (true, false), "nothing new the second time");
+    assert_eq!(git::fetch_in_background(&sb.root.join("nowhere")), (false, false));
+
+    // What it brought is other people's work: the user's own commit is not counted.
+    let (log, me) = git::others_log(&a);
+    assert_eq!(me, "test@spoon.invalid");
+    assert_eq!(Others::from_log(&log, &me), Others { commits: 1, pulls: 1, authors: 1 });
+}

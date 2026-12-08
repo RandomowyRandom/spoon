@@ -1,10 +1,12 @@
 //! Application shell: tabs, welcome page, clone/init, the settings window.
 
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui::{self, Align, Align2, Color32, Context, CornerRadius, CursorIcon, Key, Layout, Painter, Rect, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, Ui, ViewportBuilder, ViewportCommand, ViewportId, pos2, vec2};
 
+use crate::activity::{self, Activity, Event, Others};
 use crate::git::{self, OpResult};
 use crate::icon;
 use crate::open_in;
@@ -49,6 +51,52 @@ pub struct App {
     dirty: bool,
     /// The page the settings window shows.
     section: Section,
+    auto: AutoFetch,
+}
+
+/// Keeps the more active repositories fetched: see `activity` for which and how often.
+struct AutoFetch {
+    stats: Activity,
+    /// The stats changed and are not on disk yet; when they were last written.
+    unsaved: bool,
+    saved: i64,
+    tx: Sender<Looked>,
+    rx: Receiver<Looked>,
+    /// Repositories being fetched in the background now, and those waiting their turn.
+    running: BTreeSet<PathBuf>,
+    queue: VecDeque<PathBuf>,
+    /// When a background fetch of each was last started: one that fails waits its
+    /// pause like any other, and is not tried again at once.
+    tried: BTreeMap<PathBuf, i64>,
+    /// Those whose last background fetch did not work: offline, or no way to sign in unasked.
+    failed: BTreeSet<PathBuf>,
+    /// The tab the last visit was counted for.
+    visited: Option<PathBuf>,
+    /// When it was last decided what to fetch.
+    planned: i64,
+}
+
+/// What a background look at a repository found.
+struct Looked {
+    repo: PathBuf,
+    /// A fetch was part of the look; and it worked.
+    tried: bool,
+    fetched: bool,
+    /// The fetch brought something.
+    changed: bool,
+    others: Others,
+}
+
+/// Looks at `repo` away from the UI: fetches it when `fetch` says so, then counts
+/// what other people did there. The answer comes back through `tx`.
+fn look_at(tx: &Sender<Looked>, ctx: &Context, repo: PathBuf, fetch: bool) {
+    let (tx, ctx) = (tx.clone(), ctx.clone());
+    std::thread::spawn(move || {
+        let (fetched, changed) = if fetch { git::fetch_in_background(&repo) } else { (false, false) };
+        let (log, me) = git::others_log(&repo);
+        let _ = tx.send(Looked { others: Others::from_log(&log, &me), repo, tried: fetch, fetched, changed }); // receiver gone = app closed
+        ctx.request_repaint();
+    });
 }
 
 /// The pages of the settings window, in the order of its list.
@@ -56,10 +104,11 @@ pub struct App {
 enum Section {
     Appearance,
     Tools,
+    Fetch,
 }
 
 impl Section {
-    const ALL: [(Section, &str, &str); 2] = [(Section::Appearance, ic::PALETTE, "Appearance"), (Section::Tools, ic::TOOLS, "External tools")];
+    const ALL: [(Section, &str, &str); 3] = [(Section::Appearance, ic::PALETTE, "Appearance"), (Section::Tools, ic::TOOLS, "External tools"), (Section::Fetch, ic::FETCH, "Auto fetch")];
 }
 
 fn home_dir() -> String {
@@ -80,6 +129,8 @@ impl App {
             crate::open_in::targets();
         });
         let (clone_tx, clone_rx) = channel();
+        let (tx, rx) = channel();
+        let auto = AutoFetch { stats: Activity::load(), unsaved: false, saved: activity::now(), tx, rx, running: BTreeSet::new(), queue: VecDeque::new(), tried: BTreeMap::new(), failed: BTreeSet::new(), visited: None, planned: 0 };
         let mut app = Self {
             prefs,
             colors,
@@ -97,6 +148,7 @@ impl App {
             focused: true,
             dirty: false,
             section: Section::Appearance,
+            auto,
         };
         for path in app.prefs.open.clone().into_iter().chain(open) {
             app.open_repo(ctx, &path);
@@ -131,6 +183,7 @@ impl App {
                 let mut repo = RepoView::new(root.clone(), self.prefs.history_limit, folders, ctx);
                 repo.folder_colors.clone_from(self.prefs.colors_of(&root));
                 self.repos.push(repo);
+                look_at(&self.auto.tx, ctx, root.clone(), false);
                 self.repos.len() - 1
             }
         });
@@ -226,10 +279,88 @@ impl App {
         }
         // Files may have changed while another window had focus.
         let focused = ctx.input(|i| i.focused);
-        if focused && !self.focused && let Some(repo) = self.active.and_then(|i| self.repos.get_mut(i)).filter(|r| !r.is_busy()) {
+        let refocus = focused && !self.focused;
+        if refocus && let Some(repo) = self.active.and_then(|i| self.repos.get_mut(i)).filter(|r| !r.is_busy()) {
             repo.reload(ctx);
         }
         self.focused = focused;
+        self.keep_fetched(ctx, refocus);
+    }
+
+    /// Counts what the user does in each repository, and fetches the more active half
+    /// of them in the background: each when its pause is over, and all that are over a
+    /// minute old when the window comes back (`refocus`).
+    fn keep_fetched(&mut self, ctx: &Context, refocus: bool) {
+        let now = activity::now();
+        let Self { auto, repos, prefs, active, notice, .. } = self;
+        let front = active.and_then(|index| repos.get(index)).map(|repo| repo.path.clone());
+        let mut seen: Vec<(PathBuf, Event)> = Vec::new();
+        if front != auto.visited {
+            seen.extend(front.clone().map(|repo| (repo, Event::Visit)));
+            auto.visited = front;
+        } else if refocus {
+            seen.extend(front.map(|repo| (repo, Event::Focus)));
+        }
+        for repo in repos.iter_mut() {
+            seen.extend(repo.events.drain(..).map(|event| (repo.path.clone(), event)));
+        }
+        for (repo, event) in seen {
+            let stats = auto.stats.of_mut(&repo);
+            stats.record(event, now);
+            // The user's own fetch counts as one, and may have brought other people's work.
+            if matches!(event, Event::Fetch | Event::Pull) {
+                stats.fetched = now;
+                look_at(&auto.tx, ctx, repo, false);
+            }
+            auto.unsaved = true;
+        }
+        while let Ok(looked) = auto.rx.try_recv() {
+            auto.running.remove(&looked.repo);
+            let stats = auto.stats.of_mut(&looked.repo);
+            stats.others = looked.others;
+            if looked.fetched {
+                stats.fetched = now;
+                auto.failed.remove(&looked.repo);
+            } else if looked.tried {
+                auto.failed.insert(looked.repo.clone());
+            }
+            auto.unsaved = true;
+            if looked.changed && let Some(tab) = repos.iter_mut().find(|tab| tab.path == looked.repo) {
+                tab.refresh_refs(ctx);
+            }
+        }
+        if !prefs.auto_fetch {
+            auto.queue.clear();
+        } else if refocus || now - auto.planned >= 5 {
+            auto.planned = now;
+            for (repo, score) in auto.stats.kept(&prefs.repos, now) {
+                let last = auto.stats.of(&repo).map_or(0, |stats| stats.fetched).max(auto.tried.get(&repo).copied().unwrap_or(0));
+                if activity::due(score, last, now, refocus) && !auto.running.contains(&repo) && !auto.queue.contains(&repo) {
+                    auto.queue.push_back(repo);
+                }
+            }
+        }
+        // Two at a time. One whose tab is in the middle of something waits for the next plan.
+        while auto.running.len() < 2
+            && let Some(repo) = auto.queue.pop_front()
+        {
+            if repos.iter().any(|tab| tab.path == repo && tab.is_busy()) || !repo.join(".git").exists() {
+                continue;
+            }
+            auto.tried.insert(repo.clone(), now);
+            auto.running.insert(repo.clone());
+            look_at(&auto.tx, ctx, repo, true);
+        }
+        if auto.unsaved && now - auto.saved >= 30 {
+            (auto.unsaved, auto.saved) = (false, now);
+            if let Err(reason) = auto.stats.save() {
+                *notice = Some((reason, true));
+            }
+        }
+        // Wake up for the next plan even when nothing else happens.
+        if prefs.auto_fetch {
+            ctx.request_repaint_after(std::time::Duration::from_secs(5));
+        }
     }
 
     fn logo(&mut self, ctx: &Context) -> TextureHandle {
@@ -451,6 +582,7 @@ impl App {
             match self.section {
                 Section::Appearance => self.appearance_page(ui, page),
                 Section::Tools => self.tools_page(ui, page),
+                Section::Fetch => self.fetch_page(ui, page),
             }
             ui.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape))
         });
@@ -460,6 +592,57 @@ impl App {
     }
 
     /// The programs Spoon hands work to. For now: the one that shows a diff.
+    fn fetch_page(&mut self, ui: &mut Ui, area: Rect) {
+        let c = self.colors;
+        page_head(ui, &c, area, ic::FETCH, "Auto fetch", "The repositories you use most are fetched on their own, so they are up to date when you look.");
+        let column = Rect::from_min_max(pos2(area.left(), area.top() + 80.0), pos2(area.left() + 720.0f32.min(area.width()), area.bottom()));
+        let now = activity::now();
+        let mut on = self.prefs.auto_fetch;
+        let ranked = self.auto.stats.ranked(&self.prefs.repos, now);
+        let kept = if on { self.auto.stats.kept(&self.prefs.repos, now).len() } else { 0 };
+        w::child(ui, "fetch-page", column, |ui| {
+            ScrollArea::vertical().id_salt("fetch-page").auto_shrink(false).show(ui, |ui| {
+                let note = |ui: &mut Ui, text: &str| {
+                    ui.label(egui::RichText::new(text).font(theme::body(12.5)).color(c.on_surface_variant));
+                };
+                let card = egui::Frame::new().fill(c.surface).corner_radius(w::radius(28.0)).inner_margin(egui::Margin::symmetric(22, 14));
+                card.show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    w::switch(ui, &mut on, "Keep active repositories fetched");
+                    ui.add_space(8.0);
+                    note(ui, "The more active half of your repositories is fetched in the background: every two minutes while one is in heavy use, down to every half hour. Coming back to Spoon fetches them as well, unless the last fetch is under a minute old.");
+                });
+                ui.add_space(12.0);
+                card.show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    w::field_label(ui, "Repositories");
+                    note(ui, "Most active first. Activity is three parts what you do (visits, commits, pulls, pushes; it fades over days) and one part what others do (their commits and pull requests of the last two weeks).");
+                    ui.add_space(6.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (place, (repo, score)) in ranked.iter().enumerate() {
+                        let stats = self.auto.stats.of(repo).cloned().unwrap_or_default();
+                        let state = match (self.auto.running.contains(repo), place < kept && *score > 0.0) {
+                            (true, _) => "Fetching now".to_string(),
+                            (_, true) if self.auto.failed.contains(repo) => "Last fetch failed".to_string(),
+                            (_, true) => format!("Every {} min", (activity::pause(*score) as f32 / 60.0).round()),
+                            (_, false) => "Not kept fetched".to_string(),
+                        };
+                        let fetched = match crate::repo::ago(stats.fetched, now, "long").as_str() {
+                            _ if stats.fetched == 0 => "Not fetched yet".to_string(),
+                            "now" => "Fetched just now".to_string(),
+                            ago => format!("Fetched {ago} ago"),
+                        };
+                        activity_row(ui, &c, repo, stats.mine(now), stats.others.score(), &state, &fetched, place < kept && *score > 0.0);
+                    }
+                });
+            });
+        });
+        if on != self.prefs.auto_fetch {
+            self.prefs.auto_fetch = on;
+            self.save_prefs();
+        }
+    }
+
     fn tools_page(&mut self, ui: &mut Ui, area: Rect) {
         let c = self.colors;
         let mut tools = self.prefs.tools.clone();
@@ -648,6 +831,30 @@ fn page_head(ui: &Ui, c: &Colors, area: Rect, icon: &str, title: &str, about: &s
     head
 }
 
+/// A repository in the auto fetch page: its name, how active the user and other people
+/// are in it (0 to 1 each), how often it is fetched, and when it last was.
+#[allow(clippy::too_many_arguments)]
+fn activity_row(ui: &mut Ui, c: &Colors, repo: &Path, mine: f32, others: f32, state: &str, fetched: &str, kept: bool) {
+    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
+    let p = ui.painter();
+    let name = repo.file_name().map_or_else(|| repo.display().to_string(), |name| name.to_string_lossy().into_owned());
+    let texts = row.right() - 150.0;
+    let meters = texts - 250.0;
+    w::label_in(p, Rect::from_min_max(row.min, pos2(meters - 12.0, row.bottom())), &name, theme::emph(13.5), if kept { c.on_surface } else { c.on_surface_variant });
+    for (n, (label, value, fill)) in [("You", mine, c.primary), ("Others", others, c.tertiary)].into_iter().enumerate() {
+        let left = meters + n as f32 * 122.0;
+        p.text(pos2(left, row.center().y - 9.0), Align2::LEFT_CENTER, label, theme::body(11.5), c.on_surface_variant);
+        let track = Rect::from_min_size(pos2(left, row.center().y + 3.0), vec2(104.0, 6.0));
+        p.rect_filled(track, w::radius(3.0), c.surface_highest);
+        if value > 0.0 {
+            p.rect_filled(track.with_max_x(track.left() + (track.width() * value).max(6.0)), w::radius(3.0), fill);
+        }
+    }
+    p.text(pos2(texts, row.center().y - 9.0), Align2::LEFT_CENTER, state, theme::emph(12.5), if kept { c.on_surface } else { c.outline });
+    p.text(pos2(texts, row.center().y + 8.0), Align2::LEFT_CENTER, fetched, theme::body(12.0), c.on_surface_variant);
+    resp.on_hover_text(repo.display().to_string());
+}
+
 /// One section in the settings window's list.
 fn section_item(ui: &mut Ui, c: &Colors, icon: &str, label: &str, selected: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
@@ -754,6 +961,11 @@ impl eframe::App for App {
     fn save(&mut self, _storage: &mut dyn eframe::Storage) {
         if self.dirty {
             self.save_prefs();
+        }
+        if std::mem::take(&mut self.auto.unsaved)
+            && let Err(reason) = self.auto.stats.save()
+        {
+            self.notice = Some((reason, true));
         }
     }
 
