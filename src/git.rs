@@ -705,12 +705,15 @@ pub struct Snapshot {
     pub worktrees: Vec<Worktree>,
 }
 
-pub fn snapshot(repo: &Path, q: &LogQuery) -> Snapshot {
+/// Everything shown of a repository, read at once. `files` are its changes when they
+/// are known already and nothing can have touched the files since (after a fetch or a
+/// push): the status is then left out, which with LFS files can take a second by itself.
+pub fn snapshot(repo: &Path, q: &LogQuery, files: Option<Vec<Change>>) -> Snapshot {
     std::thread::scope(|s| {
         let commits = s.spawn(|| commits(repo, q));
         let branches = s.spawn(|| branches(repo));
         let tags = s.spawn(|| tags(repo));
-        let changes = s.spawn(|| status(repo));
+        let changes = s.spawn(move || files.unwrap_or_else(|| status(repo)));
         let stashes = s.spawn(|| stashes(repo));
         Snapshot {
             head: head(repo),
@@ -882,7 +885,8 @@ impl Op {
                     Some(r) => arg(r, "remote")?,
                     None => "--all".into(),
                 };
-                one(flagged(&["fetch", "--progress"], &[(*prune, "--prune")], &[target]))
+                // Several remotes, and submodules, are fetched side by side: the wait is the network's.
+                one(flagged(&["fetch", "--progress", "--jobs=0"], &[(*prune, "--prune")], &[target]))
             }
             Op::Pull { remote, branch, rebase, autostash } => {
                 let flags = [(*rebase, "--rebase"), (!*rebase, "--no-rebase"), (*autostash, "--autostash")];

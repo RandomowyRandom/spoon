@@ -1738,7 +1738,7 @@ fn init_clone_root_and_snapshot() {
     op(&a, Op::CreateTag { name: "t".into(), target: "HEAD".into(), message: String::new() });
     op(&a, Op::StashPush { message: "s".into(), include_untracked: true });
     write(&a, "dirty.txt", "d\n");
-    let snap = git::snapshot(&a, &LogQuery::default());
+    let snap = git::snapshot(&a, &LogQuery::default(), None);
     assert_eq!(snap.head, Head::Branch("main".into()));
     assert_eq!(snap.state, InProgress::None);
     assert_eq!((snap.commits.len(), snap.tags.len(), snap.stashes.len(), snap.remotes.len(), snap.changes.len()), (1, 1, 1, 1, 1));
@@ -1747,9 +1747,16 @@ fn init_clone_root_and_snapshot() {
     assert_eq!(snap.worktrees[0].branch, "main");
     assert!(snap.submodules.is_empty());
 
+    // After a fetch the files are as they were: their known changes are kept without
+    // asking git again, while everything a fetch can move is read anew.
+    write(&a, "later.txt", "l\n");
+    op(&a, Op::CreateTag { name: "t2".into(), target: "HEAD".into(), message: String::new() });
+    let kept = git::snapshot(&a, &LogQuery::default(), Some(snap.changes.clone()));
+    assert_eq!((kept.changes, kept.tags.len()), (snap.changes, 2));
+
     // A brand-new repository has no commits and an unborn branch.
     let fresh = sb.repo("fresh");
-    let snap = git::snapshot(&fresh, &LogQuery::default());
+    let snap = git::snapshot(&fresh, &LogQuery::default(), None);
     assert_eq!(snap.head, Head::Branch("main".into()));
     assert!(snap.commits.is_empty() && snap.branches.is_empty());
     drop(origin);

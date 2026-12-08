@@ -271,13 +271,20 @@ impl RepoView {
     }
 
     pub fn reload(&mut self, ctx: &Context) {
+        self.refresh(ctx, false);
+    }
+
+    /// Reads the repository again. With `refs_only` the files cannot have changed (a
+    /// fetch or a push moves refs alone), so what is known of them is kept.
+    fn refresh(&mut self, ctx: &Context, refs_only: bool) {
         if self.loading {
             return;
         }
         self.loading = true;
         let query = self.query.clone();
+        let files = self.snap.as_ref().filter(|_| refs_only).map(|snap| snap.changes.clone());
         self.spawn(ctx, move |repo| {
-            let snap = git::snapshot(repo, &query);
+            let snap = git::snapshot(repo, &query, files);
             // Search results are not contiguous history, so they get no graph.
             let graph = if query.search.is_some() { Graph::default() } else { graph::layout(&snap.commits) };
             Msg::Snapshot(Box::new(snap), graph)
@@ -387,7 +394,7 @@ impl RepoView {
             self.amend = false;
         }
         self.loading = false; // a snapshot from before the operation is stale; ask again
-        self.reload(ctx);
+        self.refresh(ctx, matches!(title, "Fetch" | "Push"));
     }
 
     /// Loads the conflict panel's data for a file. Data already shown for the same
